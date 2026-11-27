@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { detectPitchYIN } from './PitchDetector';
 import { computeChromaFromTimeDomain } from './ChromaAnalyzer';
-import { evaluateTargetChord, matchChord } from './ChordMatcher';
+import { evaluateTargetChord, matchChord, StrumDetector } from './ChordMatcher';
 import { MetronomeScheduler } from './Synth';
-import { freqToNoteInfo } from '../chords/theory';
+import { freqToNoteInfo, getVoicingFrequencies } from '../chords/theory';
+import { BASIC_8_IDS, getChordById } from '../chords/voicings';
+import type { Voicing } from '../chords/types';
 
 function synthesizeSineSum(
   frequencies: number[],
@@ -22,6 +24,60 @@ function synthesizeSineSum(
       sum += Math.sin(2 * Math.PI * f * t);
     }
     out[i] = sum * perVoiceAmp;
+  }
+  return out;
+}
+
+/**
+ * Synthesizes a realistic acoustic guitar strum with harmonics (1..5),
+ * quieter single-string treble 3rds relative to doubled open bass strings,
+ * optional microphone EQ tilt (bass_rolloff or bass_boost), and slight detuning.
+ */
+function synthesizeGuitarVoicing(
+  voicing: Voicing,
+  sampleRate: number,
+  options: {
+    micProfile?: 'flat' | 'bass_rolloff' | 'bass_boost';
+    detuneCents?: number;
+    noiseLevel?: number;
+  } = {}
+): Float32Array {
+  const length = 16384;
+  const out = new Float32Array(length);
+  const freqs = getVoicingFrequencies(voicing, 440);
+  const harmonicAmps = [1.0, 0.72, 0.55, 0.32, 0.18];
+  const micProfile = options.micProfile ?? 'flat';
+  const detuneRatio = Math.pow(2, (options.detuneCents ?? 0) / 1200);
+  const noiseLevel = options.noiseLevel ?? 0.002;
+
+  for (let sIdx = 0; sIdx < freqs.length; sIdx++) {
+    // Treble fretted strings (higher index) are often 2x–3x softer than open bass strings
+    const stringWeight = sIdx <= 1 ? 1.4 : sIdx === freqs.length - 2 ? 0.52 : 0.85;
+    const f0 = freqs[sIdx] * detuneRatio;
+
+    for (let h = 0; h < harmonicAmps.length; h++) {
+      const f = f0 * (h + 1);
+      if (f > sampleRate * 0.45) continue;
+      let micGain = 1.0;
+      if (micProfile === 'bass_rolloff' && f < 140) {
+        micGain = 0.25; // laptop mic -12 dB bass rolloff
+      } else if (micProfile === 'bass_boost' && f < 220) {
+        micGain = 2.2; // desk mic proximity boost
+      }
+      const amp = (0.14 * stringWeight * harmonicAmps[h] * micGain) / freqs.length;
+      const phase = (sIdx * 0.7 + h * 1.1) % (2 * Math.PI);
+      for (let i = 0; i < length; i++) {
+        out[i] += amp * Math.sin(2 * Math.PI * f * (i / sampleRate) + phase);
+      }
+    }
+  }
+
+  // Deterministic pseudo-random room noise
+  let seed = 1337;
+  for (let i = 0; i < length; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const rand = (seed / 0xffffffff) * 2 - 1;
+    out[i] += rand * noiseLevel;
   }
   return out;
 }
@@ -93,6 +149,100 @@ test('Acceptance Criterion 2: Chroma + ChordMatcher classifies C major, A minor,
   const targetEval = evaluateTargetChord(dyadChroma.chroma, 0, 'maj');
   assert.equal(targetEval.success, false);
   assert.ok(targetEval.missingPitchClasses.includes(7));
+});
+
+test('Realistic acoustic guitar recognition passes all Basic 8 chords (including A major) across mic EQ profiles and rejects wrong chords', () => {
+  const sampleRates = [44100, 48000];
+  const profiles: ('flat' | 'bass_rolloff' | 'bass_boost')[] = [
+    'flat',
+    'bass_rolloff',
+    'bass_boost',
+  ];
+
+  for (const sr of sampleRates) {
+    for (const profile of profiles) {
+      for (const id of BASIC_8_IDS) {
+        const chord = getChordById(id)!;
+        const buf = synthesizeGuitarVoicing(chord.voicings[0], sr, {
+          micProfile: profile,
+          detuneCents: 10,
+        });
+        const res = computeChromaFromTimeDomain(buf, sr, { minRms: 0.005 });
+        assert.ok(res !== null, `Silent buffer for ${id} (${profile}, ${sr})`);
+        const ev = evaluateTargetChord(res.chroma, chord.root, chord.quality, chord.voicings[0]);
+        assert.equal(
+          ev.success,
+          true,
+          `Failed ${chord.name} (${profile}, ${sr}): reason=${ev.reason}, top=${ev.topMatch?.name}, missing=${ev.missingPitchClasses.join(',')}`
+        );
+      }
+    }
+  }
+
+  // Negative controls: Am must NOT pass as A, Em must NOT pass as E, muted C#4 (A5) must fail A
+  const aMaj = getChordById('A_maj')!;
+  const aMin = getChordById('A_m')!;
+  const eMaj = getChordById('E_maj')!;
+  const eMin = getChordById('E_m')!;
+
+  const amBuf = synthesizeGuitarVoicing(aMin.voicings[0], 44100);
+  const amChroma = computeChromaFromTimeDomain(amBuf, 44100)!;
+  assert.equal(evaluateTargetChord(amChroma.chroma, aMaj.root, aMaj.quality, aMaj.voicings[0]).success, false);
+
+  const emBuf = synthesizeGuitarVoicing(eMin.voicings[0], 44100);
+  const emChroma = computeChromaFromTimeDomain(emBuf, 44100)!;
+  assert.equal(evaluateTargetChord(emChroma.chroma, eMaj.root, eMaj.quality, eMaj.voicings[0]).success, false);
+
+  // Muted 2nd string (no C#4) on A major -> [-1, 0, 2, 2, -1, 0]
+  const mutedABuf = synthesizeGuitarVoicing({ frets: [-1, 0, 2, 2, -1, 0], fingers: [0, 0, 1, 2, 0, 0], baseFret: 1 }, 44100);
+  const mutedAChroma = computeChromaFromTimeDomain(mutedABuf, 44100)!;
+  const mutedAEval = evaluateTargetChord(mutedAChroma.chroma, aMaj.root, aMaj.quality, aMaj.voicings[0]);
+  assert.equal(mutedAEval.success, false);
+  assert.ok(mutedAEval.missingPitchClasses.includes(1)); // C# = pc 1
+
+  // StrumDetector accepts onset-triggered A major strum within <= 300ms
+  const aBuf = synthesizeGuitarVoicing(aMaj.voicings[0], 44100);
+  const aChroma = computeChromaFromTimeDomain(aBuf, 44100)!;
+  const onsetDetector = new StrumDetector();
+  let onsetResolved = false;
+  let latency = 0;
+  for (let frame = 0; frame < 10; frame++) {
+    const evt = onsetDetector.processFrame(
+      frame * 35,
+      frame === 0 ? 0.002 : 0.025,
+      aChroma.chroma,
+      aMaj.root,
+      aMaj.quality,
+      aMaj.voicings[0]
+    );
+    if (evt.phase === 'resolved' && evt.evaluation?.success) {
+      onsetResolved = true;
+      latency = evt.latencyMs;
+      break;
+    }
+  }
+  assert.equal(onsetResolved, true);
+  assert.ok(latency <= 300, `Expected <= 300ms onset verdict, got ${latency}ms`);
+
+  // StrumDetector also accepts gentle/soft sustained A major without a sharp onset spike
+  const softDetector = new StrumDetector();
+  softDetector.processFrame(0, 0.008, null, aMaj.root, aMaj.quality, aMaj.voicings[0]);
+  let softResolved = false;
+  for (let frame = 1; frame <= 6; frame++) {
+    const evt = softDetector.processFrame(
+      frame * 35,
+      0.011,
+      aChroma.chroma,
+      aMaj.root,
+      aMaj.quality,
+      aMaj.voicings[0]
+    );
+    if (evt.phase === 'resolved' && evt.evaluation?.success) {
+      softResolved = true;
+      break;
+    }
+  }
+  assert.equal(softResolved, true);
 });
 
 test('Acceptance Criterion 6: MetronomeScheduler schedules 120 BPM clicks at 500ms +- 1ms intervals', () => {

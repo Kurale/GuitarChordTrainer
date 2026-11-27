@@ -37,7 +37,7 @@ export const DebugChromaPanel: React.FC<DebugChromaPanelProps> = ({
               <div className="w-full bg-stone-200 dark:bg-stone-800 rounded-sm h-14 flex items-end overflow-hidden">
                 <div
                   className={`w-full transition-all duration-75 ${
-                    val >= 0.4 ? 'bg-amber-500' : 'bg-stone-400 dark:bg-stone-600'
+                    val >= 0.22 ? 'bg-amber-500' : 'bg-stone-400 dark:bg-stone-600'
                   }`}
                   style={{ height: `${pct}%` }}
                 />

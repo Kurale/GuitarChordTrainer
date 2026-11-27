@@ -27,6 +27,7 @@ interface ChordTemplate {
   name: string;
   root: PitchClass;
   quality: Quality;
+  pitchClasses: PitchClass[];
   vector: Float32Array;
 }
 
@@ -49,8 +50,11 @@ function buildTemplates(): ChordTemplate[] {
     for (const quality of ALL_QUALITIES) {
       const vec = new Float32Array(12);
       const intervals = QUALITY_INTERVALS[quality];
+      const pitchClasses: PitchClass[] = [];
       for (const interval of intervals) {
-        vec[(root + interval) % 12] = 1;
+        const pc = ((root + interval) % 12) as PitchClass;
+        vec[pc] = 1;
+        pitchClasses.push(pc);
       }
       // Unit L2 normalization
       const norm = Math.sqrt(intervals.length);
@@ -62,6 +66,7 @@ function buildTemplates(): ChordTemplate[] {
         name: formatChordSymbol(rootPc, quality),
         root: rootPc,
         quality,
+        pitchClasses,
         vector: vec,
       });
     }
@@ -71,9 +76,29 @@ function buildTemplates(): ChordTemplate[] {
 
 const CHORD_TEMPLATES = buildTemplates();
 
+function scoreTemplate(chroma: readonly number[], chromaNorm: number, tpl: ChordTemplate): number {
+  let dot = 0;
+  let missingCount = 0;
+  let minPcEnergy = Infinity;
+  for (let i = 0; i < 12; i++) {
+    dot += (chroma[i] ?? 0) * tpl.vector[i];
+  }
+  for (const pc of tpl.pitchClasses) {
+    const val = chroma[pc] ?? 0;
+    if (val < minPcEnergy) minPcEnergy = val;
+    if (val < 0.18) {
+      missingCount++;
+    }
+  }
+  // Slight parsimony guard so 4-note extensions (maj7/m7/7) don't beat 3-note triads
+  // on weak harmonic overtones of the 3rd/5th.
+  const extensionGuard = tpl.pitchClasses.length === 4 && minPcEnergy < 0.55 ? 0.04 : 0;
+  return dot / chromaNorm - missingCount * 0.06 - extensionGuard;
+}
+
 /**
  * Cosine similarity matching against all 12 roots × 9 qualities.
- * Requires top-1 - top-2 >= 0.05 and at least 3 active pitch classes for a confident verdict.
+ * Requires top-1 - top-2 >= marginThreshold and at least 3 active pitch classes for a confident verdict.
  */
 export function matchChord(
   chroma: readonly number[],
@@ -84,7 +109,7 @@ export function matchChord(
   for (let i = 0; i < 12; i++) {
     const val = chroma[i] ?? 0;
     chromaNormSq += val * val;
-    if (val >= 0.25) activeNotes++;
+    if (val >= 0.2) activeNotes++;
   }
 
   if (chromaNormSq <= 1e-8) {
@@ -95,11 +120,7 @@ export function matchChord(
   const candidates: ChordMatchCandidate[] = [];
 
   for (const tpl of CHORD_TEMPLATES) {
-    let dot = 0;
-    for (let i = 0; i < 12; i++) {
-      dot += (chroma[i] ?? 0) * tpl.vector[i];
-    }
-    const score = dot / chromaNorm;
+    const score = scoreTemplate(chroma, chromaNorm, tpl);
     candidates.push({
       id: tpl.id,
       name: tpl.name,
@@ -117,7 +138,7 @@ export function matchChord(
   const confident =
     best !== null &&
     activeNotes >= 3 &&
-    best.score >= 0.65 &&
+    best.score >= 0.62 &&
     margin >= marginThreshold;
 
   return {
@@ -137,9 +158,9 @@ export interface TargetEvaluationResult {
 }
 
 /**
- * Evaluate whether a chroma frame (or averaged strum chroma) matches the expected target chord:
- * 1) Every expected pitch class >= 0.4 of frame max.
- * 2) Top-1 template match equals target (root, quality).
+ * Evaluate whether a chroma frame (or averaged strum chroma) matches the expected target chord.
+ * Calibrated for real guitar acoustics where doubled bass strings are louder than single-string 3rds
+ * and 3rd/5th overtones leak weak extension notes (e.g. B or G# inside an A major strum).
  */
 export function evaluateTargetChord(
   chroma: readonly number[],
@@ -148,17 +169,67 @@ export function evaluateTargetChord(
   voicing?: Voicing
 ): TargetEvaluationResult {
   const expectedPcs = getChordPitchClasses(targetRoot, targetQuality);
-  const missingPitchClasses = expectedPcs.filter((pc) => (chroma[pc] ?? 0) < 0.4);
+  const missingPitchClasses = expectedPcs.filter((pc) => (chroma[pc] ?? 0) < 0.22);
+
+  let chromaNormSq = 0;
+  for (let i = 0; i < 12; i++) {
+    const v = chroma[i] ?? 0;
+    chromaNormSq += v * v;
+  }
+  const chromaNorm = Math.sqrt(Math.max(1e-8, chromaNormSq));
+
+  const targetTpl = CHORD_TEMPLATES.find(
+    (tpl) => tpl.root === targetRoot && tpl.quality === targetQuality
+  );
+  const targetScore = targetTpl ? scoreTemplate(chroma, chromaNorm, targetTpl) : 0;
 
   const match = matchChord(chroma, 0.03);
   const topMatch = match.best;
+
+  // Guard against major/minor confusion (e.g. Am played when A is expected)
+  let conflictingThird = false;
+  if (targetQuality === 'maj') {
+    const minor3 = ((targetRoot + 3) % 12) as PitchClass;
+    const major3 = ((targetRoot + 4) % 12) as PitchClass;
+    if ((chroma[minor3] ?? 0) > 0.32 && (chroma[minor3] ?? 0) > (chroma[major3] ?? 0) * 1.15) {
+      conflictingThird = true;
+    }
+  } else if (targetQuality === 'm') {
+    const minor3 = ((targetRoot + 3) % 12) as PitchClass;
+    const major3 = ((targetRoot + 4) % 12) as PitchClass;
+    if ((chroma[major3] ?? 0) > 0.32 && (chroma[major3] ?? 0) > (chroma[minor3] ?? 0) * 1.15) {
+      conflictingThird = true;
+    }
+  }
 
   const topIsTarget =
     topMatch !== null &&
     topMatch.root === targetRoot &&
     topMatch.quality === targetQuality;
 
-  if (missingPitchClasses.length === 0 && topIsTarget) {
+  let isAllowedSuperset = false;
+  if (topMatch && !topIsTarget) {
+    const topPcs = getChordPitchClasses(topMatch.root, topMatch.quality);
+    const containsAllExpected = expectedPcs.every((pc) => topPcs.includes(pc));
+    if (containsAllExpected) {
+      const extraPcs = topPcs.filter((pc) => !expectedPcs.includes(pc));
+      const maxExtraEnergy = extraPcs.reduce<number>(
+        (m, pc) => Math.max(m, chroma[pc] ?? 0),
+        0
+      );
+      if (maxExtraEnergy < 0.6) {
+        isAllowedSuperset = true;
+      }
+    }
+  }
+
+  const scoreCompetitive =
+    targetScore >= 0.65 &&
+    (topIsTarget ||
+      isAllowedSuperset ||
+      (topMatch !== null && topMatch.score - targetScore <= 0.05));
+
+  if (missingPitchClasses.length === 0 && !conflictingThird && scoreCompetitive) {
     return {
       success: true,
       topMatch,
@@ -253,24 +324,31 @@ export interface StrumEvent {
 }
 
 /**
- * Onset-triggered strum analyzer:
- * Detects sharp RMS rise -> collects post-attack sustain frames -> delivers initial verdict
- * within <= 300ms and refines over the 1.2s strum window.
+ * Onset-triggered strum analyzer with sustained-ring fallback:
+ * Detects short-window RMS rise -> skips initial pick transient (~110ms) -> evaluates
+ * sliding sustain chroma from 230ms up to 1350ms, and also accepts 4 consecutive clean
+ * sustain frames for gentle/soft strums.
  */
 export class StrumDetector {
   private prevRms = 0;
   private phase: StrumPhase = 'idle';
   private onsetTimestampMs = 0;
-  private lastVerdictMs = 0;
-  private frames: number[][] = [];
+  private lastVerdictMs = -10000;
+  private peakRms = 0;
+  private sustainFrames: number[][] = [];
+  private allFrames: number[][] = [];
+  private sustainedMatchStreak = 0;
   private lastEvaluation: TargetEvaluationResult | null = null;
 
   reset(): void {
     this.prevRms = 0;
     this.phase = 'idle';
     this.onsetTimestampMs = 0;
-    this.lastVerdictMs = 0;
-    this.frames = [];
+    this.lastVerdictMs = -10000;
+    this.peakRms = 0;
+    this.sustainFrames = [];
+    this.allFrames = [];
+    this.sustainedMatchStreak = 0;
     this.lastEvaluation = null;
   }
 
@@ -282,33 +360,81 @@ export class StrumDetector {
     targetQuality: Quality,
     voicing?: Voicing
   ): StrumEvent {
-    const onsetThreshold = 0.015;
+    const onsetThreshold = 0.011;
     const isSharpRise =
-      rms > onsetThreshold &&
-      (this.prevRms < 0.008 || rms > this.prevRms * 1.9) &&
-      nowMs - this.lastVerdictMs > 450;
+      rms >= onsetThreshold &&
+      (this.prevRms < 0.007 || rms > this.prevRms * 1.55) &&
+      nowMs - this.lastVerdictMs > 300;
 
-    if (this.phase === 'idle' && isSharpRise) {
+    if (this.phase === 'resolved' && nowMs - this.lastVerdictMs > 400) {
+      this.phase = 'idle';
+    }
+
+    if ((this.phase === 'idle' || this.phase === 'resolved') && isSharpRise) {
       this.phase = 'collecting';
       this.onsetTimestampMs = nowMs;
-      this.frames = [];
+      this.peakRms = rms;
+      this.sustainFrames = [];
+      this.allFrames = [];
+      this.sustainedMatchStreak = 0;
       this.lastEvaluation = null;
     }
 
     this.prevRms = rms;
 
-    if (this.phase === 'collecting') {
-      if (chroma) {
-        this.frames.push(chroma);
+    // Gentle/soft strum fallback: if chord rings cleanly for 4 consecutive frames (~130ms)
+    if (this.phase === 'idle') {
+      if (rms >= 0.01 && chroma && nowMs - this.lastVerdictMs > 350) {
+        const evalRes = evaluateTargetChord(chroma, targetRoot, targetQuality, voicing);
+        if (evalRes.success) {
+          this.sustainedMatchStreak += 1;
+          if (this.sustainedMatchStreak >= 4) {
+            this.phase = 'resolved';
+            this.lastVerdictMs = nowMs;
+            this.sustainedMatchStreak = 0;
+            this.lastEvaluation = evalRes;
+            return {
+              phase: 'resolved',
+              evaluation: evalRes,
+              averagedChroma: chroma,
+              latencyMs: 130,
+            };
+          }
+        } else {
+          this.sustainedMatchStreak = 0;
+        }
+      } else {
+        this.sustainedMatchStreak = 0;
       }
+    }
+
+    if (this.phase === 'collecting') {
+      if (rms > this.peakRms) this.peakRms = rms;
       const elapsed = nowMs - this.onsetTimestampMs;
 
-      // Early fast response (<= 300ms) once we have at least 4 frames (~130-240ms)
-      if (elapsed >= 220 && this.frames.length >= 3) {
-        const avg = averageChromaFrames(this.frames);
-        const evaluation = evaluateTargetChord(avg, targetRoot, targetQuality, voicing);
+      if (chroma) {
+        this.allFrames.push(chroma);
+        // Skip first 110ms of pick sweep / attack transient so bass-first frames don't dilute 3rds
+        if (elapsed >= 110) {
+          this.sustainFrames.push(chroma);
+          if (this.sustainFrames.length > 10) {
+            this.sustainFrames.shift();
+          }
+        }
+      }
+
+      const activeSet = this.sustainFrames.length >= 2 ? this.sustainFrames : this.allFrames;
+
+      if (elapsed >= 230 && activeSet.length >= 2) {
+        const avg = averageChromaFrames(activeSet);
+        const avgEval = evaluateTargetChord(avg, targetRoot, targetQuality, voicing);
+        const latestEval = chroma
+          ? evaluateTargetChord(chroma, targetRoot, targetQuality, voicing)
+          : avgEval;
+        const evaluation = avgEval.success ? avgEval : latestEval.success ? latestEval : avgEval;
         this.lastEvaluation = evaluation;
-        if (evaluation.success || elapsed >= 1200) {
+
+        if (evaluation.success) {
           this.phase = 'resolved';
           this.lastVerdictMs = nowMs;
           return {
@@ -318,11 +444,26 @@ export class StrumDetector {
             latencyMs: Math.round(elapsed),
           };
         }
-      } else if (elapsed >= 1200) {
-        const avg = averageChromaFrames(this.frames);
+      }
+
+      if (elapsed >= 1350) {
+        // Ignore tiny accidental clicks/bumps that decayed immediately instead of counting a wrong attempt
+        if (this.peakRms < 0.013 && this.sustainFrames.length < 3) {
+          this.phase = 'idle';
+          this.lastEvaluation = null;
+          return {
+            phase: 'idle',
+            evaluation: null,
+            averagedChroma: null,
+            latencyMs: 0,
+          };
+        }
+
+        const avg = averageChromaFrames(activeSet.length > 0 ? activeSet : this.allFrames);
         const evaluation = evaluateTargetChord(avg, targetRoot, targetQuality, voicing);
         this.phase = 'resolved';
         this.lastVerdictMs = nowMs;
+        this.lastEvaluation = evaluation;
         return {
           phase: 'resolved',
           evaluation,
@@ -330,10 +471,6 @@ export class StrumDetector {
           latencyMs: Math.round(elapsed),
         };
       }
-    }
-
-    if (this.phase === 'resolved' && nowMs - this.lastVerdictMs > 900) {
-      this.phase = 'idle';
     }
 
     return {

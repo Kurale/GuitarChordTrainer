@@ -189,7 +189,7 @@ export function useChroma(enabled: boolean, a4Hz: number): ChromaHookState {
 
       const rms = computeRms(data.samples);
       const result = computeChromaFromTimeDomain(data.samples, data.sampleRate, {
-        minRms: 0.008,
+        minRms: 0.006,
         a4Hz,
       });
 

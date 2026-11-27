@@ -275,9 +275,11 @@ export const TrainerPage: React.FC = () => {
       const data = AudioEngine.readTimeDomain();
       if (!data) return;
 
-      const rms = computeRms(data.samples);
+      const onsetLen = Math.min(data.samples.length, Math.max(1024, Math.round(data.sampleRate * 0.046)));
+      const onsetSlice = data.samples.subarray(data.samples.length - onsetLen);
+      const rms = computeRms(onsetSlice);
       const chromaRes = computeChromaFromTimeDomain(data.samples, data.sampleRate, {
-        minRms: 0.008,
+        minRms: 0.006,
         a4Hz,
       });
 
