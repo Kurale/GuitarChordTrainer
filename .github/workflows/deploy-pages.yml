@@ -39,6 +39,12 @@ jobs:
         env:
           PAGES_BASE: /GuitarChordTrainer/
 
+      # GitHub Pages has no SPA fallback: serving index.html as 404.html makes
+      # deep links like /trainer and page refreshes work (React Router then
+      # resolves the path client-side).
+      - name: Add SPA fallback
+        run: cp dist/index.html dist/404.html
+
       # Switches Pages from "deploy from branch" to the Actions source.
       - uses: actions/configure-pages@v5
         with:
