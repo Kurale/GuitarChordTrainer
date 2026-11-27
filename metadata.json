@@ -1,0 +1,6 @@
+{
+  "name": "ChordLab — Тренажёр гитарных аккордов",
+  "description": "Браузерный тренажёр гитарных аккордов с распознаванием через микрофон, хроматическим тюнером, метрономом и уроками для начинающих.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
