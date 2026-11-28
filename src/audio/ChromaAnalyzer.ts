@@ -186,7 +186,7 @@ export function mapPowerSpectrumToChroma(
     const rightMean = rightCount > 0 ? rightSum / rightCount : 0;
     const localBg = leftCount > 0 && rightCount > 0 ? Math.min(leftMean, rightMean) : Math.max(leftMean, rightMean);
 
-    const floor = Math.max(maxMag * 0.025, localBg * 1.15);
+    const floor = Math.max(maxMag * 0.032, localBg * 1.2);
     const excess = mag - floor;
     if (excess <= 0) continue;
 
@@ -194,7 +194,7 @@ export function mapPowerSpectrumToChroma(
 
     // Taper frequencies above 460 Hz (above open-chord fundamentals) to reduce 3rd/5th overtones
     const freqWeight =
-      freq <= 460 ? 1.0 : Math.max(0.22, 1.0 - ((freq - 460) / (maxFreq - 460)) * 0.78);
+      freq <= 460 ? 1.0 : Math.max(0.2, 1.0 - ((freq - 460) / (maxFreq - 460)) * 0.8);
 
     // Suppress isolated 3rd/5th harmonics (e.g. F#4=370Hz from B2, B4=494Hz from E3, C#5=554Hz from A2)
     // when their octave fundamental (f/2) is missing and f/3 is substantially stronger.
@@ -203,13 +203,13 @@ export function mapPowerSpectrumToChroma(
       const sub2 = peakNearFreq(mags, freq / 2, binFreq, minBin, maxBin);
       const sub3 = peakNearFreq(mags, freq / 3, binFreq, minBin, maxBin);
       const sub5 = peakNearFreq(mags, freq / 5, binFreq, minBin, maxBin);
-      if (sub2 < mag * 0.3 && (sub3 > mag * 1.4 || sub5 > mag * 1.4)) {
-        harmonicFactor = 0.25;
+      if (sub2 < mag * 0.3 && (sub3 > mag * 1.35 || sub5 > mag * 1.35)) {
+        harmonicFactor = 0.2;
       }
     }
 
-    // Log compression reduces loudness disparity between booming open bass strings and treble 3rds
-    const compressed = Math.log1p((excess / maxMag) * 16);
+    // Balanced log compression: preserves single-string 3rds while keeping weak noise/overtones low
+    const compressed = Math.log1p((excess / maxMag) * 11);
 
     const midiFloat = 69 + 12 * Math.log2(freq / a4Hz);
     const nearestMidi = Math.round(midiFloat);

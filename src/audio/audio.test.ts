@@ -224,14 +224,64 @@ test('Realistic acoustic guitar recognition passes all Basic 8 chords (including
   assert.equal(onsetResolved, true);
   assert.ok(latency <= 300, `Expected <= 300ms onset verdict, got ${latency}ms`);
 
+  // Open-string strum (0-0-0-0-0-0 -> E, A, D, G, B) MUST NOT pass any Basic 8 chord or Em7
+  const openStringsVoicing: Voicing = {
+    frets: [0, 0, 0, 0, 0, 0],
+    fingers: [0, 0, 0, 0, 0, 0],
+    baseFret: 1,
+  };
+  for (const sr of sampleRates) {
+    for (const profile of profiles) {
+      const openBuf = synthesizeGuitarVoicing(openStringsVoicing, sr, { micProfile: profile });
+      const openChroma = computeChromaFromTimeDomain(openBuf, sr, { minRms: 0.005 })!;
+      for (const id of [...BASIC_8_IDS, 'E_m7']) {
+        const chord = getChordById(id)!;
+        const ev = evaluateTargetChord(
+          openChroma.chroma,
+          chord.root,
+          chord.quality,
+          chord.voicings[0]
+        );
+        assert.equal(
+          ev.success,
+          false,
+          `Open strings falsely matched ${chord.name} (${profile}, ${sr})`
+        );
+      }
+    }
+  }
+
+  // Uneven/decaying open-string strum (e.g. A & D quieter than E, G, B) must not pass Em or G
+  const unevenOpenFreqs = [82.41, 110.0, 146.83, 196.0, 246.94, 329.63];
+  const unevenWeights = [1.5, 0.5, 0.4, 1.0, 0.9, 1.0];
+  const unevenBuf = new Float32Array(16384);
+  unevenOpenFreqs.forEach((f0, idx) => {
+    [1, 0.7, 0.5, 0.3].forEach((ha, h) => {
+      const f = f0 * (h + 1);
+      const amp = 0.08 * unevenWeights[idx] * ha;
+      for (let i = 0; i < 16384; i++) {
+        unevenBuf[i] += amp * Math.sin((2 * Math.PI * f * i) / 44100 + idx);
+      }
+    });
+  });
+  const unevenChroma = computeChromaFromTimeDomain(unevenBuf, 44100, { minRms: 0.005 })!;
+  for (const id of BASIC_8_IDS) {
+    const chord = getChordById(id)!;
+    assert.equal(
+      evaluateTargetChord(unevenChroma.chroma, chord.root, chord.quality, chord.voicings[0]).success,
+      false,
+      `Uneven open strings falsely matched ${chord.name}`
+    );
+  }
+
   // StrumDetector also accepts gentle/soft sustained A major without a sharp onset spike
   const softDetector = new StrumDetector();
   softDetector.processFrame(0, 0.008, null, aMaj.root, aMaj.quality, aMaj.voicings[0]);
   let softResolved = false;
-  for (let frame = 1; frame <= 6; frame++) {
+  for (let frame = 1; frame <= 8; frame++) {
     const evt = softDetector.processFrame(
       frame * 35,
-      0.011,
+      0.012,
       aChroma.chroma,
       aMaj.root,
       aMaj.quality,
